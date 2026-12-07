@@ -1,0 +1,506 @@
+// Package cryptocompat provides Node.js-compatible AES-256-GCM encryption
+// (16-byte IV with scrypt key derivation), versioned `enc:v1:` plaintext-fallback
+// migration helpers, secret masking, and Laravel for Go package integration.
+package cryptocompat
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+
+	"golang.org/x/crypto/scrypt"
+)
+
+const (
+	// IVLength is the 16-byte GCM IV/nonce length commonly used by Node.js
+	// crypto.randomBytes(16) + crypto.createCipheriv("aes-256-gcm", key, iv).
+	IVLength = 16
+
+	// AuthTagLength is the 16-byte AES-GCM authentication tag size.
+	AuthTagLength = 16
+
+	// KeyLength is the 32-byte AES-256 key length.
+	KeyLength = 32
+
+	// DefaultSalt matches Node.js crypto.scryptSync(secret, "salt", 32).
+	DefaultSalt = "salt"
+
+	// DefaultScryptN, DefaultScryptR, DefaultScryptP match Node.js scryptSync defaults.
+	DefaultScryptN = 16384
+	DefaultScryptR = 8
+	DefaultScryptP = 1
+
+	// DefaultPrefix is the versioned ciphertext prefix used for gradual
+	// plaintext-to-encrypted column migrations.
+	DefaultPrefix = "enc:v1:"
+
+	// MaskedSecret is the placeholder returned when masking secrets.
+	MaskedSecret = "••••"
+
+	// DefaultMinMaskLength is the minimum plaintext length required before the
+	// trailing 4 characters are revealed in masked output.
+	DefaultMinMaskLength = 12
+
+	// DefaultPlaintextLogLimit caps unique row IDs logged by the default
+	// plaintext-fallback warning deduplicator to avoid unbounded memory growth.
+	DefaultPlaintextLogLimit = 1000
+
+	maxKeyCacheEntries = 64
+)
+
+var (
+	// ErrEmptySecret is returned when encryption or decryption is attempted
+	// without a non-empty secret.
+	ErrEmptySecret = errors.New("cryptocompat: encryption secret is required")
+
+	// ErrInvalidFormat is returned when a ciphertext string does not match the
+	// expected `base64(iv):base64(authTag):base64(ciphertext)` wire format.
+	ErrInvalidFormat = errors.New("cryptocompat: invalid encrypted text format")
+
+	// ErrInvalidAuthTag is returned when the decoded GCM auth tag is not 16 bytes.
+	ErrInvalidAuthTag = errors.New("cryptocompat: invalid auth tag length")
+
+	// ErrInvalidIV is returned when the decoded IV is empty.
+	ErrInvalidIV = errors.New("cryptocompat: invalid IV length")
+)
+
+var (
+	keyCacheMu sync.RWMutex
+	keyCache   = make(map[string][]byte)
+)
+
+// DeriveKey derives a 32-byte AES-256 key matching Node.js
+// `crypto.scryptSync(secret, "salt", 32)` (N=16384, r=8, p=1).
+// Results are cached in memory by SHA-256 fingerprint for fast repeated calls.
+func DeriveKey(secret string) ([]byte, error) {
+	return DeriveKeyWithSalt(secret, DefaultSalt)
+}
+
+// DeriveKeyWithSalt derives a 32-byte AES-256 key with a custom salt using
+// Node.js scrypt defaults (N=16384, r=8, p=1).
+func DeriveKeyWithSalt(secret, salt string) ([]byte, error) {
+	if secret == "" {
+		return nil, ErrEmptySecret
+	}
+	if salt == "" {
+		salt = DefaultSalt
+	}
+
+	cacheID := keyCacheFingerprint(secret, salt)
+	keyCacheMu.RLock()
+	if cached, ok := keyCache[cacheID]; ok && len(cached) == KeyLength {
+		out := make([]byte, KeyLength)
+		copy(out, cached)
+		keyCacheMu.RUnlock()
+		return out, nil
+	}
+	keyCacheMu.RUnlock()
+
+	key, err := scrypt.Key([]byte(secret), []byte(salt), DefaultScryptN, DefaultScryptR, DefaultScryptP, KeyLength)
+	if err != nil {
+		return nil, fmt.Errorf("cryptocompat: scrypt key derivation failed: %w", err)
+	}
+
+	keyCacheMu.Lock()
+	if len(keyCache) >= maxKeyCacheEntries {
+		clear(keyCache)
+	}
+	stored := make([]byte, KeyLength)
+	copy(stored, key)
+	keyCache[cacheID] = stored
+	keyCacheMu.Unlock()
+
+	return key, nil
+}
+
+func keyCacheFingerprint(secret, salt string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(secret))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(salt))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// EncryptWithSecret encrypts plaintext using Node.js-compatible AES-256-GCM
+// with a 16-byte random IV and scrypt-derived key, returning
+// `base64(iv):base64(authTag):base64(ciphertext)`.
+func EncryptWithSecret(plaintext, secret string) (string, error) {
+	key, err := DeriveKey(secret)
+	if err != nil {
+		return "", err
+	}
+	return encryptWithKey(plaintext, key)
+}
+
+// DecryptWithSecret decrypts a Node.js-compatible
+// `base64(iv):base64(authTag):base64(ciphertext)` payload using secret.
+func DecryptWithSecret(encryptedText, secret string) (string, error) {
+	key, err := DeriveKey(secret)
+	if err != nil {
+		return "", err
+	}
+	return decryptWithKey(encryptedText, key)
+}
+
+func encryptWithKey(plaintext string, key []byte) (string, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", fmt.Errorf("cryptocompat: new aes cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCMWithNonceSize(block, IVLength)
+	if err != nil {
+		return "", fmt.Errorf("cryptocompat: new gcm: %w", err)
+	}
+	iv := make([]byte, IVLength)
+	if _, err := rand.Read(iv); err != nil {
+		return "", fmt.Errorf("cryptocompat: generate iv: %w", err)
+	}
+	sealed := gcm.Seal(nil, iv, []byte(plaintext), nil)
+	if len(sealed) < AuthTagLength {
+		return "", errors.New("cryptocompat: unexpected sealed output length")
+	}
+	ciphertext := sealed[:len(sealed)-AuthTagLength]
+	authTag := sealed[len(sealed)-AuthTagLength:]
+
+	return base64.StdEncoding.EncodeToString(iv) + ":" +
+		base64.StdEncoding.EncodeToString(authTag) + ":" +
+		base64.StdEncoding.EncodeToString(ciphertext), nil
+}
+
+func decryptWithKey(encryptedText string, key []byte) (string, error) {
+	iv, authTag, ciphertext, err := splitPayload(encryptedText)
+	if err != nil {
+		return "", err
+	}
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", fmt.Errorf("cryptocompat: new aes cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCMWithNonceSize(block, len(iv))
+	if err != nil {
+		return "", fmt.Errorf("cryptocompat: new gcm: %w", err)
+	}
+
+	combined := make([]byte, 0, len(ciphertext)+len(authTag))
+	combined = append(combined, ciphertext...)
+	combined = append(combined, authTag...)
+
+	plain, err := gcm.Open(nil, iv, combined, nil)
+	if err != nil {
+		return "", fmt.Errorf("cryptocompat: decryption failed: %w", err)
+	}
+	return string(plain), nil
+}
+
+func splitPayload(encryptedText string) (iv, authTag, ciphertext []byte, err error) {
+	parts := strings.Split(encryptedText, ":")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" {
+		return nil, nil, nil, ErrInvalidFormat
+	}
+	iv, err = base64.StdEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("cryptocompat: invalid iv base64: %w", err)
+	}
+	if len(iv) == 0 {
+		return nil, nil, nil, ErrInvalidIV
+	}
+	authTag, err = base64.StdEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("cryptocompat: invalid authTag base64: %w", err)
+	}
+	if len(authTag) != AuthTagLength {
+		return nil, nil, nil, ErrInvalidAuthTag
+	}
+	if parts[2] != "" {
+		ciphertext, err = base64.StdEncoding.DecodeString(parts[2])
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("cryptocompat: invalid ciphertext base64: %w", err)
+		}
+	}
+	return iv, authTag, ciphertext, nil
+}
+
+// IsEncrypted reports whether text matches the 3-segment
+// `base64(iv):base64(authTag):base64(ciphertext)` wire format with a 16-byte
+// auth tag (with or without the `enc:v1:` prefix).
+func IsEncrypted(text string) bool {
+	raw := strings.TrimPrefix(text, DefaultPrefix)
+	iv, tag, _, err := splitPayload(raw)
+	return err == nil && len(iv) > 0 && len(tag) == AuthTagLength
+}
+
+// IsPrefixed reports whether value starts with the versioned `enc:v1:` prefix.
+func IsPrefixed(value string) bool {
+	return strings.HasPrefix(value, DefaultPrefix)
+}
+
+// EncryptPrefixed encrypts value with secret and prepends `enc:v1:`.
+// It is idempotent: empty strings return "", and values already prefixed with
+// `enc:v1:` are returned unchanged.
+func EncryptPrefixed(value, secret string) (string, error) {
+	if value == "" || strings.HasPrefix(value, DefaultPrefix) {
+		return value, nil
+	}
+	enc, err := EncryptWithSecret(value, secret)
+	if err != nil {
+		return "", err
+	}
+	return DefaultPrefix + enc, nil
+}
+
+// ReadPrefixed decrypts an `enc:v1:`-prefixed value or falls back to returning
+// an unprefixed legacy plaintext value with wasPlaintext=true so callers can
+// perform zero-downtime encryption backfills.
+func ReadPrefixed(value, secret string) (plaintext string, wasPlaintext bool, err error) {
+	if value == "" {
+		return "", false, nil
+	}
+	if !strings.HasPrefix(value, DefaultPrefix) {
+		return value, true, nil
+	}
+	plain, err := DecryptWithSecret(strings.TrimPrefix(value, DefaultPrefix), secret)
+	if err != nil {
+		return "", false, err
+	}
+	return plain, false, nil
+}
+
+// MaskSecret masks a plaintext secret as `"••••" + last 4 characters`, or
+// `"••••"` when shorter than DefaultMinMaskLength (12 characters). Empty input
+// returns "".
+func MaskSecret(plaintext string) string {
+	if plaintext == "" {
+		return ""
+	}
+	runes := []rune(plaintext)
+	if len(runes) < DefaultMinMaskLength {
+		return MaskedSecret
+	}
+	return MaskedSecret + string(runes[len(runes)-4:])
+}
+
+// MaskStoredSecret safely masks an encrypted database value (either raw
+// `iv:tag:ciphertext` or `enc:v1:`-prefixed) for UI display.
+// Returns `"••••" + last 4 characters` of the decrypted plaintext, or `"••••"`
+// whenever stored is nil, empty, undecryptable, legacy plaintext, or shorter
+// than 12 characters. It never returns raw ciphertext or unencrypted secrets.
+func MaskStoredSecret(stored *string, secret string) string {
+	if stored == nil || *stored == "" {
+		return MaskedSecret
+	}
+	raw := strings.TrimPrefix(*stored, DefaultPrefix)
+	plain, err := DecryptWithSecret(raw, secret)
+	if err != nil {
+		return MaskedSecret
+	}
+	runes := []rune(plain)
+	if len(runes) < DefaultMinMaskLength {
+		return MaskedSecret
+	}
+	return MaskedSecret + string(runes[len(runes)-4:])
+}
+
+// AuditHash returns a deterministic, non-reversible `"sha256:<16-hex>"`
+// fingerprint suitable for audit logs without exposing the underlying secret.
+// Returns "" when value is empty.
+func AuditHash(value string) string {
+	if value == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(value))
+	return "sha256:" + hex.EncodeToString(sum[:])[:16]
+}
+
+// Option configures a Cipher instance.
+type Option func(*Cipher)
+
+// WithPrefix overrides the versioned prefix (defaults to "enc:v1:").
+func WithPrefix(prefix string) Option {
+	return func(c *Cipher) {
+		if prefix != "" {
+			c.prefix = prefix
+		}
+	}
+}
+
+// WithSalt overrides the scrypt key-derivation salt (defaults to "salt").
+func WithSalt(salt string) Option {
+	return func(c *Cipher) {
+		if salt != "" {
+			c.salt = salt
+		}
+	}
+}
+
+// WithMinMaskLength overrides the minimum plaintext length before showing the
+// trailing 4 characters (defaults to 12).
+func WithMinMaskLength(n int) Option {
+	return func(c *Cipher) {
+		if n > 4 {
+			c.minMaskLength = n
+		}
+	}
+}
+
+// WithPlaintextFallbackHook sets a callback invoked whenever ReadPrefixed reads
+// an unprefixed legacy plaintext value (useful for telemetry or lazy re-encryption).
+func WithPlaintextFallbackHook(fn func(recordID string)) Option {
+	return func(c *Cipher) {
+		c.onPlaintextFallback = fn
+	}
+}
+
+// WithLogger overrides the structured logger used by default warning/error logs.
+func WithLogger(logger *slog.Logger) Option {
+	return func(c *Cipher) {
+		if logger != nil {
+			c.logger = logger
+		}
+	}
+}
+
+// Cipher binds a derived AES-256 key, prefix, and migration hooks for repeated
+// encrypt/decrypt/mask operations across a service.
+type Cipher struct {
+	key                 []byte
+	prefix              string
+	salt                string
+	minMaskLength       int
+	onPlaintextFallback func(recordID string)
+	logger              *slog.Logger
+
+	plaintextMu       sync.Mutex
+	plaintextLogged   map[string]struct{}
+	plaintextLogLimit int
+}
+
+// NewCipher validates secret, derives the AES-256 key once, and returns a
+// concurrency-safe Cipher.
+func NewCipher(secret string, opts ...Option) (*Cipher, error) {
+	c := &Cipher{
+		prefix:            DefaultPrefix,
+		salt:              DefaultSalt,
+		minMaskLength:     DefaultMinMaskLength,
+		logger:            slog.Default(),
+		plaintextLogged:   make(map[string]struct{}),
+		plaintextLogLimit: DefaultPlaintextLogLimit,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	key, err := DeriveKeyWithSalt(secret, c.salt)
+	if err != nil {
+		return nil, err
+	}
+	c.key = key
+	return c, nil
+}
+
+// Prefix returns the configured versioned prefix (e.g. "enc:v1:").
+func (c *Cipher) Prefix() string { return c.prefix }
+
+// Encrypt encrypts plaintext into `base64(iv):base64(authTag):base64(ciphertext)`.
+func (c *Cipher) Encrypt(plaintext string) (string, error) {
+	return encryptWithKey(plaintext, c.key)
+}
+
+// Decrypt decrypts a `base64(iv):base64(authTag):base64(ciphertext)` string.
+func (c *Cipher) Decrypt(encryptedText string) (string, error) {
+	return decryptWithKey(encryptedText, c.key)
+}
+
+// IsPrefixed reports whether value starts with the cipher's configured prefix.
+func (c *Cipher) IsPrefixed(value string) bool {
+	return strings.HasPrefix(value, c.prefix)
+}
+
+// EncryptPrefixed encrypts value and prepends the cipher's prefix.
+// Empty values return "" and already-prefixed values are returned unchanged.
+func (c *Cipher) EncryptPrefixed(value string) (string, error) {
+	if value == "" || strings.HasPrefix(value, c.prefix) {
+		return value, nil
+	}
+	enc, err := c.Encrypt(value)
+	if err != nil {
+		return "", err
+	}
+	return c.prefix + enc, nil
+}
+
+// ReadPrefixed decrypts a prefixed value or returns a legacy unprefixed value
+// with wasPlaintext=true while firing the plaintext-fallback hook (or logging
+// a deduplicated warning once per recordID).
+func (c *Cipher) ReadPrefixed(value, recordID string) (plaintext string, wasPlaintext bool, err error) {
+	if value == "" {
+		return "", false, nil
+	}
+	if !strings.HasPrefix(value, c.prefix) {
+		c.notifyPlaintextFallback(recordID)
+		return value, true, nil
+	}
+	plain, err := c.Decrypt(strings.TrimPrefix(value, c.prefix))
+	if err != nil {
+		return "", false, err
+	}
+	return plain, false, nil
+}
+
+// ReadPrefixedOrEmpty behaves like ReadPrefixed on an optional pointer, never
+// returning an error; on decryption failure it logs only recordID and returns "".
+func (c *Cipher) ReadPrefixedOrEmpty(value *string, recordID string) string {
+	if value == nil || *value == "" {
+		return ""
+	}
+	plain, _, err := c.ReadPrefixed(*value, recordID)
+	if err != nil {
+		c.logger.Error("cryptocompat: secret could not be decrypted; skipping", "recordId", recordID)
+		return ""
+	}
+	return plain
+}
+
+// MaskStoredSecret decrypts stored (raw or prefixed) and returns `"••••" + last 4`
+// or `"••••"` on nil/empty/error/short/plaintext values.
+func (c *Cipher) MaskStoredSecret(stored *string) string {
+	if stored == nil || *stored == "" {
+		return MaskedSecret
+	}
+	raw := strings.TrimPrefix(*stored, c.prefix)
+	plain, err := c.Decrypt(raw)
+	if err != nil {
+		return MaskedSecret
+	}
+	runes := []rune(plain)
+	if len(runes) < c.minMaskLength {
+		return MaskedSecret
+	}
+	return MaskedSecret + string(runes[len(runes)-4:])
+}
+
+func (c *Cipher) notifyPlaintextFallback(recordID string) {
+	if c.onPlaintextFallback != nil {
+		c.onPlaintextFallback(recordID)
+		return
+	}
+	if recordID == "" {
+		recordID = "(unknown record)"
+	}
+	c.plaintextMu.Lock()
+	defer c.plaintextMu.Unlock()
+	if _, seen := c.plaintextLogged[recordID]; seen || len(c.plaintextLogged) >= c.plaintextLogLimit {
+		return
+	}
+	c.plaintextLogged[recordID] = struct{}{}
+	c.logger.Warn("cryptocompat: value is still plaintext (pre-backfill fallback)", "recordId", recordID)
+}
