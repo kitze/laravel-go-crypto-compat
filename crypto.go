@@ -6,6 +6,7 @@ package cryptocompat
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -68,8 +69,15 @@ var (
 	// ErrInvalidAuthTag is returned when the decoded GCM auth tag is not 16 bytes.
 	ErrInvalidAuthTag = errors.New("cryptocompat: invalid auth tag length")
 
-	// ErrInvalidIV is returned when the decoded IV is empty.
+	// ErrInvalidIV is returned when the decoded IV is not IVLength (16) bytes.
 	ErrInvalidIV = errors.New("cryptocompat: invalid IV length")
+
+	// ErrPlaintextNotAllowed is returned by Cipher.ReadPrefixed when
+	// DisablePlaintextFallback is enabled and an unprefixed value is encountered.
+	ErrPlaintextNotAllowed = errors.New("cryptocompat: plaintext fallback is disabled")
+
+	// ErrNilCipher is returned when a method is called on a nil or uninitialized *Cipher.
+	ErrNilCipher = errors.New("cryptocompat: cipher is nil or uninitialized")
 )
 
 var (
@@ -185,7 +193,7 @@ func decryptWithKey(encryptedText string, key []byte) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cryptocompat: new aes cipher: %w", err)
 	}
-	gcm, err := cipher.NewGCMWithNonceSize(block, len(iv))
+	gcm, err := cipher.NewGCMWithNonceSize(block, IVLength)
 	if err != nil {
 		return "", fmt.Errorf("cryptocompat: new gcm: %w", err)
 	}
@@ -210,7 +218,7 @@ func splitPayload(encryptedText string) (iv, authTag, ciphertext []byte, err err
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("cryptocompat: invalid iv base64: %w", err)
 	}
-	if len(iv) == 0 {
+	if len(iv) != IVLength {
 		return nil, nil, nil, ErrInvalidIV
 	}
 	authTag, err = base64.StdEncoding.DecodeString(parts[1])
@@ -231,11 +239,11 @@ func splitPayload(encryptedText string) (iv, authTag, ciphertext []byte, err err
 
 // IsEncrypted reports whether text matches the 3-segment
 // `base64(iv):base64(authTag):base64(ciphertext)` wire format with a 16-byte
-// auth tag (with or without the `enc:v1:` prefix).
+// IV and 16-byte auth tag (with or without the `enc:v1:` prefix).
 func IsEncrypted(text string) bool {
 	raw := strings.TrimPrefix(text, DefaultPrefix)
 	iv, tag, _, err := splitPayload(raw)
-	return err == nil && len(iv) > 0 && len(tag) == AuthTagLength
+	return err == nil && len(iv) == IVLength && len(tag) == AuthTagLength
 }
 
 // IsPrefixed reports whether value starts with the versioned `enc:v1:` prefix.
@@ -309,15 +317,33 @@ func MaskStoredSecret(stored *string, secret string) string {
 	return MaskedSecret + string(runes[len(runes)-4:])
 }
 
-// AuditHash returns a deterministic, non-reversible `"sha256:<16-hex>"`
-// fingerprint suitable for audit logs without exposing the underlying secret.
+// AuditHash returns a deterministic, unsalted `"sha256:<16-hex>"`
+// fingerprint suitable for audit logs without exposing high-entropy secrets.
 // Returns "" when value is empty.
+//
+// Security note: AuditHash is unsalted SHA-256 truncated to 64 bits. It is only
+// appropriate for high-entropy secrets (e.g. random API keys or tokens). Do NOT
+// use AuditHash on low-entropy values (emails, usernames, short IDs, PINs),
+// which can be reversed via offline dictionary or rainbow-table lookups; use
+// AuditHashWithKey (or Cipher.AuditHash) with a server-side secret key instead.
 func AuditHash(value string) string {
 	if value == "" {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(value))
 	return "sha256:" + hex.EncodeToString(sum[:])[:16]
+}
+
+// AuditHashWithKey returns a keyed HMAC-SHA256 `"hmac-sha256:<16-hex>"` audit
+// fingerprint bound to key so low-entropy inputs cannot be offline brute-forced
+// without possession of key. Returns "" if value or key is empty.
+func AuditHashWithKey(key []byte, value string) string {
+	if value == "" || len(key) == 0 {
+		return ""
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(value))
+	return "hmac-sha256:" + hex.EncodeToString(mac.Sum(nil))[:16]
 }
 
 // Option configures a Cipher instance.
@@ -359,6 +385,14 @@ func WithPlaintextFallbackHook(fn func(recordID string)) Option {
 	}
 }
 
+// WithDisablePlaintextFallback disables legacy unprefixed plaintext fallback
+// in Cipher.ReadPrefixed, causing unprefixed values to return ErrPlaintextNotAllowed.
+func WithDisablePlaintextFallback(disable bool) Option {
+	return func(c *Cipher) {
+		c.disablePlaintextFallback = disable
+	}
+}
+
 // WithLogger overrides the structured logger used by default warning/error logs.
 func WithLogger(logger *slog.Logger) Option {
 	return func(c *Cipher) {
@@ -371,12 +405,13 @@ func WithLogger(logger *slog.Logger) Option {
 // Cipher binds a derived AES-256 key, prefix, and migration hooks for repeated
 // encrypt/decrypt/mask operations across a service.
 type Cipher struct {
-	key                 []byte
-	prefix              string
-	salt                string
-	minMaskLength       int
-	onPlaintextFallback func(recordID string)
-	logger              *slog.Logger
+	key                      []byte
+	prefix                   string
+	salt                     string
+	minMaskLength            int
+	disablePlaintextFallback bool
+	onPlaintextFallback      func(recordID string)
+	logger                   *slog.Logger
 
 	plaintextMu       sync.Mutex
 	plaintextLogged   map[string]struct{}
@@ -407,27 +442,44 @@ func NewCipher(secret string, opts ...Option) (*Cipher, error) {
 	return c, nil
 }
 
-// Prefix returns the configured versioned prefix (e.g. "enc:v1:").
-func (c *Cipher) Prefix() string { return c.prefix }
+// Prefix returns the configured versioned prefix (e.g. "enc:v1:"), or "" on a nil receiver.
+func (c *Cipher) Prefix() string {
+	if c == nil {
+		return ""
+	}
+	return c.prefix
+}
 
 // Encrypt encrypts plaintext into `base64(iv):base64(authTag):base64(ciphertext)`.
 func (c *Cipher) Encrypt(plaintext string) (string, error) {
+	if c == nil || len(c.key) != KeyLength {
+		return "", ErrNilCipher
+	}
 	return encryptWithKey(plaintext, c.key)
 }
 
 // Decrypt decrypts a `base64(iv):base64(authTag):base64(ciphertext)` string.
 func (c *Cipher) Decrypt(encryptedText string) (string, error) {
+	if c == nil || len(c.key) != KeyLength {
+		return "", ErrNilCipher
+	}
 	return decryptWithKey(encryptedText, c.key)
 }
 
 // IsPrefixed reports whether value starts with the cipher's configured prefix.
 func (c *Cipher) IsPrefixed(value string) bool {
+	if c == nil || c.prefix == "" {
+		return false
+	}
 	return strings.HasPrefix(value, c.prefix)
 }
 
 // EncryptPrefixed encrypts value and prepends the cipher's prefix.
 // Empty values return "" and already-prefixed values are returned unchanged.
 func (c *Cipher) EncryptPrefixed(value string) (string, error) {
+	if c == nil || len(c.key) != KeyLength {
+		return "", ErrNilCipher
+	}
 	if value == "" || strings.HasPrefix(value, c.prefix) {
 		return value, nil
 	}
@@ -440,12 +492,19 @@ func (c *Cipher) EncryptPrefixed(value string) (string, error) {
 
 // ReadPrefixed decrypts a prefixed value or returns a legacy unprefixed value
 // with wasPlaintext=true while firing the plaintext-fallback hook (or logging
-// a deduplicated warning once per recordID).
+// a deduplicated warning once per recordID). When DisablePlaintextFallback is
+// enabled, unprefixed values return ErrPlaintextNotAllowed.
 func (c *Cipher) ReadPrefixed(value, recordID string) (plaintext string, wasPlaintext bool, err error) {
+	if c == nil || len(c.key) != KeyLength {
+		return "", false, ErrNilCipher
+	}
 	if value == "" {
 		return "", false, nil
 	}
 	if !strings.HasPrefix(value, c.prefix) {
+		if c.disablePlaintextFallback {
+			return "", false, ErrPlaintextNotAllowed
+		}
 		c.notifyPlaintextFallback(recordID)
 		return value, true, nil
 	}
@@ -459,12 +518,14 @@ func (c *Cipher) ReadPrefixed(value, recordID string) (plaintext string, wasPlai
 // ReadPrefixedOrEmpty behaves like ReadPrefixed on an optional pointer, never
 // returning an error; on decryption failure it logs only recordID and returns "".
 func (c *Cipher) ReadPrefixedOrEmpty(value *string, recordID string) string {
-	if value == nil || *value == "" {
+	if c == nil || value == nil || *value == "" {
 		return ""
 	}
 	plain, _, err := c.ReadPrefixed(*value, recordID)
 	if err != nil {
-		c.logger.Error("cryptocompat: secret could not be decrypted; skipping", "recordId", recordID)
+		if c.logger != nil {
+			c.logger.Error("cryptocompat: secret could not be decrypted; skipping", "recordId", recordID)
+		}
 		return ""
 	}
 	return plain
@@ -473,7 +534,7 @@ func (c *Cipher) ReadPrefixedOrEmpty(value *string, recordID string) string {
 // MaskStoredSecret decrypts stored (raw or prefixed) and returns `"••••" + last 4`
 // or `"••••"` on nil/empty/error/short/plaintext values.
 func (c *Cipher) MaskStoredSecret(stored *string) string {
-	if stored == nil || *stored == "" {
+	if c == nil || stored == nil || *stored == "" {
 		return MaskedSecret
 	}
 	raw := strings.TrimPrefix(*stored, c.prefix)
@@ -486,6 +547,15 @@ func (c *Cipher) MaskStoredSecret(stored *string) string {
 		return MaskedSecret
 	}
 	return MaskedSecret + string(runes[len(runes)-4:])
+}
+
+// AuditHash returns a keyed HMAC-SHA256 fingerprint using the cipher's derived key.
+// Returns "" on a nil or uninitialized cipher or empty value.
+func (c *Cipher) AuditHash(value string) string {
+	if c == nil || len(c.key) != KeyLength {
+		return ""
+	}
+	return AuditHashWithKey(c.key, value)
 }
 
 func (c *Cipher) notifyPlaintextFallback(recordID string) {

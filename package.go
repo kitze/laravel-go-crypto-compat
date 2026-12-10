@@ -30,6 +30,9 @@ type Config struct {
 	// RequireSecret causes Register to return ErrEmptySecret when no secret is
 	// configured instead of deferring failure until Cipher use.
 	RequireSecret bool
+	// DisablePlaintextFallback rejects unprefixed plaintext values in
+	// Cipher.ReadPrefixed with ErrPlaintextNotAllowed.
+	DisablePlaintextFallback bool
 	// OnPlaintextFallback is an optional callback fired when a legacy unprefixed
 	// value is read via Cipher.ReadPrefixed.
 	OnPlaintextFallback func(recordID string)
@@ -78,6 +81,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 			WithPrefix(cfg.Prefix),
 			WithSalt(cfg.Salt),
 			WithMinMaskLength(cfg.MinMaskLength),
+			WithDisablePlaintextFallback(cfg.DisablePlaintextFallback),
 			WithPlaintextFallbackHook(cfg.OnPlaintextFallback),
 			WithLogger(cfg.Logger),
 		)

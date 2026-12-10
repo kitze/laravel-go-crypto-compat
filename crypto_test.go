@@ -385,3 +385,99 @@ func TestLaravelPackageRegistration(t *testing.T) {
 		t.Fatalf("expected ErrEmptySecret when RequireSecret=true and env unset, got %v", err)
 	}
 }
+
+func TestStrictIVLengthKeyedAuditHashDisablePlaintextFallbackAndNilCipher(t *testing.T) {
+	secret := "hardening-secret-2026-32-bytes!!"
+
+	// 1. Exact 16-byte IV length enforced on decrypt and IsEncrypted (rejects 12-byte, 8-byte, 32-byte IVs).
+	tag16 := base64.StdEncoding.EncodeToString(make([]byte, AuthTagLength))
+	for _, ivLen := range []int{1, 8, 12, 15, 17, 32} {
+		ivB64 := base64.StdEncoding.EncodeToString(make([]byte, ivLen))
+		bad := ivB64 + ":" + tag16 + ":YWJj"
+		if IsEncrypted(bad) {
+			t.Fatalf("IsEncrypted(ivLen=%d) = true, want false", ivLen)
+		}
+		if _, err := DecryptWithSecret(bad, secret); !errors.Is(err, ErrInvalidIV) {
+			t.Fatalf("DecryptWithSecret(ivLen=%d) = %v, want ErrInvalidIV", ivLen, err)
+		}
+	}
+
+	// 2. AuditHashWithKey & Cipher.AuditHash produce keyed HMAC-SHA256 fingerprints.
+	if got := AuditHashWithKey(nil, "alice@example.com"); got != "" {
+		t.Fatalf("AuditHashWithKey(nil key) = %q, want empty", got)
+	}
+	if got := AuditHashWithKey([]byte("k1"), ""); got != "" {
+		t.Fatalf("AuditHashWithKey(empty val) = %q, want empty", got)
+	}
+	h1 := AuditHashWithKey([]byte("key-one"), "alice@example.com")
+	h2 := AuditHashWithKey([]byte("key-two"), "alice@example.com")
+	if !strings.HasPrefix(h1, "hmac-sha256:") || len(h1) != len("hmac-sha256:")+16 {
+		t.Fatalf("unexpected AuditHashWithKey format: %q", h1)
+	}
+	if h1 == h2 {
+		t.Fatalf("different keys produced identical keyed audit hash: %q", h1)
+	}
+	if h1 != AuditHashWithKey([]byte("key-one"), "alice@example.com") {
+		t.Fatal("AuditHashWithKey not deterministic")
+	}
+
+	// 3. DisablePlaintextFallback rejects unprefixed plaintext in ReadPrefixed and ReadPrefixedOrEmpty.
+	var hookCalled atomic.Int32
+	strict, err := NewCipher(secret,
+		WithDisablePlaintextFallback(true),
+		WithPlaintextFallbackHook(func(string) { hookCalled.Add(1) }),
+	)
+	if err != nil {
+		t.Fatalf("NewCipher strict: %v", err)
+	}
+	if strict.AuditHash("test-val") == "" || !strings.HasPrefix(strict.AuditHash("test-val"), "hmac-sha256:") {
+		t.Fatalf("Cipher.AuditHash unexpected: %q", strict.AuditHash("test-val"))
+	}
+	if _, _, err := strict.ReadPrefixed("legacy-plaintext-value", "row-99"); !errors.Is(err, ErrPlaintextNotAllowed) {
+		t.Fatalf("ReadPrefixed with DisablePlaintextFallback = %v, want ErrPlaintextNotAllowed", err)
+	}
+	if hookCalled.Load() != 0 {
+		t.Fatalf("fallback hook should not run when DisablePlaintextFallback=true")
+	}
+	plainVal := "legacy-plaintext-value"
+	if got := strict.ReadPrefixedOrEmpty(&plainVal, "row-99"); got != "" {
+		t.Fatalf("ReadPrefixedOrEmpty with DisablePlaintextFallback = %q, want empty", got)
+	}
+	encVal, err := strict.EncryptPrefixed("secret-value-123456")
+	if err != nil {
+		t.Fatalf("EncryptPrefixed: %v", err)
+	}
+	if got, wasPlain, err := strict.ReadPrefixed(encVal, "row-100"); err != nil || wasPlain || got != "secret-value-123456" {
+		t.Fatalf("ReadPrefixed(encrypted) = (%q, %v, %v)", got, wasPlain, err)
+	}
+
+	// 4. Nil *Cipher receiver never panics and fails closed.
+	var nilCipher *Cipher
+	if nilCipher.Prefix() != "" {
+		t.Fatalf("nil Prefix() = %q", nilCipher.Prefix())
+	}
+	if nilCipher.IsPrefixed("enc:v1:abc") {
+		t.Fatal("nil IsPrefixed() = true")
+	}
+	if _, err := nilCipher.Encrypt("x"); !errors.Is(err, ErrNilCipher) {
+		t.Fatalf("nil Encrypt = %v, want ErrNilCipher", err)
+	}
+	if _, err := nilCipher.Decrypt("a:b:c"); !errors.Is(err, ErrNilCipher) {
+		t.Fatalf("nil Decrypt = %v, want ErrNilCipher", err)
+	}
+	if _, err := nilCipher.EncryptPrefixed("x"); !errors.Is(err, ErrNilCipher) {
+		t.Fatalf("nil EncryptPrefixed = %v, want ErrNilCipher", err)
+	}
+	if _, _, err := nilCipher.ReadPrefixed("x", "r1"); !errors.Is(err, ErrNilCipher) {
+		t.Fatalf("nil ReadPrefixed = %v, want ErrNilCipher", err)
+	}
+	if got := nilCipher.ReadPrefixedOrEmpty(&encVal, "r1"); got != "" {
+		t.Fatalf("nil ReadPrefixedOrEmpty = %q, want empty", got)
+	}
+	if got := nilCipher.MaskStoredSecret(&encVal); got != MaskedSecret {
+		t.Fatalf("nil MaskStoredSecret = %q, want %q", got, MaskedSecret)
+	}
+	if got := nilCipher.AuditHash("x"); got != "" {
+		t.Fatalf("nil AuditHash = %q, want empty", got)
+	}
+}
