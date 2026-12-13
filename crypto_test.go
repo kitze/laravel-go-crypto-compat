@@ -2,14 +2,17 @@ package cryptocompat
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -139,9 +142,18 @@ func TestEncryptDecryptRoundtripAndErrors(t *testing.T) {
 	}
 
 	// Tampered auth tag rejected.
-	valid, _ := EncryptWithSecret("tamper-test", secret)
+	valid, err := EncryptWithSecret("tamper-test", secret)
+	if err != nil {
+		t.Fatalf("EncryptWithSecret fixture failed: %v", err)
+	}
 	parts := strings.Split(valid, ":")
-	tagBytes, _ := base64.StdEncoding.DecodeString(parts[1])
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 payload parts, got %d", len(parts))
+	}
+	tagBytes, err := base64.StdEncoding.DecodeString(parts[1])
+	if err != nil || len(tagBytes) != AuthTagLength {
+		t.Fatalf("invalid fixture authTag: len=%d err=%v", len(tagBytes), err)
+	}
 	tagBytes[0] ^= 0xff
 	tampered := parts[0] + ":" + base64.StdEncoding.EncodeToString(tagBytes) + ":" + parts[2]
 	if _, err := DecryptWithSecret(tampered, secret); err == nil {
@@ -234,8 +246,14 @@ func TestMaskSecretAndAuditHash(t *testing.T) {
 	}
 
 	secret := "mask-test-secret"
-	encLong, _ := EncryptWithSecret("whsec_0123456789WXYZ", secret)
-	encShort, _ := EncryptWithSecret("tiny1234", secret)
+	encLong, err := EncryptWithSecret("whsec_0123456789WXYZ", secret)
+	if err != nil {
+		t.Fatalf("EncryptWithSecret(long) failed: %v", err)
+	}
+	encShort, err := EncryptWithSecret("tiny1234", secret)
+	if err != nil {
+		t.Fatalf("EncryptWithSecret(short) failed: %v", err)
+	}
 	legacyPlain := "sk_live_unencrypted_value_1234"
 	empty := ""
 
@@ -479,5 +497,235 @@ func TestStrictIVLengthKeyedAuditHashDisablePlaintextFallbackAndNilCipher(t *tes
 	}
 	if got := nilCipher.AuditHash("x"); got != "" {
 		t.Fatalf("nil AuditHash = %q, want empty", got)
+	}
+}
+
+type blockingSlogHandler struct {
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (h *blockingSlogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *blockingSlogHandler) Handle(context.Context, slog.Record) error {
+	if h.calls.Add(1) == 1 {
+		close(h.started)
+		<-h.release
+	}
+	return nil
+}
+func (h *blockingSlogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *blockingSlogHandler) WithGroup(string) slog.Handler      { return h }
+
+func TestNotifyPlaintextFallbackUnlocksBeforeLogging(t *testing.T) {
+	handler := &blockingSlogHandler{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	c, err := NewCipher("blocking-logger-secret-2026", WithLogger(slog.New(handler)))
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		_, _, _ = c.ReadPrefixed("legacy-plain-1", "row-1")
+	}()
+
+	<-handler.started
+
+	// A second fallback for the same record ID must not block behind the first log call.
+	secondDone := make(chan struct{})
+	go func() {
+		defer close(secondDone)
+		_, _, _ = c.ReadPrefixed("legacy-plain-1", "row-1")
+	}()
+
+	select {
+	case <-secondDone:
+	case <-time.After(2 * time.Second):
+		close(handler.release)
+		t.Fatal("second ReadPrefixed blocked while logger held plaintextMu")
+	}
+
+	close(handler.release)
+	<-firstDone
+
+	if got := handler.calls.Load(); got != 1 {
+		t.Fatalf("expected 1 deduplicated warning log, got %d", got)
+	}
+}
+
+func TestDeriveKeyColdCacheSingleflight(t *testing.T) {
+	origDerive := deriveScryptKey
+	var calls atomic.Int32
+	gate := make(chan struct{})
+	started := make(chan struct{})
+
+	keyCacheMu.Lock()
+	clear(keyCache)
+	deriveScryptKey = func(secret, salt []byte) ([]byte, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-gate
+		}
+		return origDerive(secret, salt)
+	}
+	keyCacheMu.Unlock()
+	t.Cleanup(func() {
+		keyCacheMu.Lock()
+		deriveScryptKey = origDerive
+		clear(keyCache)
+		keyCacheMu.Unlock()
+	})
+
+	const secret = "cold-cache-singleflight-secret"
+	const workers = 8
+	results := make([][]byte, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = DeriveKeyWithSalt(secret, "sf-salt")
+		}(i)
+	}
+
+	<-started
+	time.Sleep(20 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected scrypt derivation to execute once, got %d", got)
+	}
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d err: %v", i, errs[i])
+		}
+		if len(results[i]) != KeyLength {
+			t.Fatalf("worker %d key len = %d", i, len(results[i]))
+		}
+		if !bytes.Equal(results[0], results[i]) {
+			t.Fatalf("worker %d derived mismatched key", i)
+		}
+	}
+	// Verify callers received independent copies.
+	results[0][0] ^= 0xff
+	if bytes.Equal(results[0], results[1]) {
+		t.Fatal("singleflight callers shared mutable key slice")
+	}
+}
+
+func TestMaskStoredSecretCustomPrefixCollidingWithRawIV(t *testing.T) {
+	const (
+		secret     = "node-go-interop-secret-2026"
+		rawVector  = "PaO8rPUgxwe+5989XOOX2g==:zL9urx+5jXqDBC9OX/zYQQ==:TN3DRqS4ctFs1cHQekzv0oKqwzyPCiGTF3NoSEowA+8="
+		wantMasked = "••••alue"
+	)
+	// Custom prefix matches the opening Base64 characters of rawVector's IV.
+	c, err := NewCipher(secret, WithPrefix("PaO8"))
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+
+	raw := rawVector
+	if got := c.MaskStoredSecret(&raw); got != wantMasked {
+		t.Fatalf("MaskStoredSecret(raw colliding prefix) = %q, want %q", got, wantMasked)
+	}
+	prefixed := "PaO8" + rawVector
+	if got := c.MaskStoredSecret(&prefixed); got != wantMasked {
+		t.Fatalf("MaskStoredSecret(prefixed) = %q, want %q", got, wantMasked)
+	}
+}
+
+func TestPackageRegistrationNormalizationAndReRegistration(t *testing.T) {
+	makeEnv := func(extra map[string]string) *config.Env {
+		m := map[string]string{
+			"APP_ENV":        "testing",
+			"APP_KEY":        "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"SESSION_DRIVER": "memory",
+			"CACHE_STORE":    "memory",
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return config.NewEnv(m)
+	}
+
+	// Normalized effective config matches runtime cipher settings.
+	pkg := New(func(c *Config) {
+		c.EnvKey = "  CUSTOM_ENC_KEY  "
+		c.Prefix = ""
+		c.Salt = ""
+		c.MinMaskLength = 2
+	})
+	env1 := makeEnv(map[string]string{"CUSTOM_ENC_KEY": "secret-one-2026"})
+	app1, err := laravel.New(laravel.Options{
+		Env:      env1,
+		Config:   config.FromEnv(env1),
+		Packages: []laravel.Package{pkg},
+	})
+	if err != nil {
+		t.Fatalf("app1 laravel.New: %v", err)
+	}
+	defer func() { _ = app1.Close() }()
+
+	gotCfg := pkg.Config()
+	if gotCfg.EnvKey != "CUSTOM_ENC_KEY" || gotCfg.Prefix != DefaultPrefix || gotCfg.Salt != DefaultSalt || gotCfg.MinMaskLength != DefaultMinMaskLength {
+		t.Fatalf("Config() not normalized: %+v", gotCfg)
+	}
+	firstCipher := pkg.Cipher()
+	if firstCipher == nil {
+		t.Fatal("expected non-nil cipher after app1 registration")
+	}
+
+	// Failed subsequent registration must not mutate previous config or cipher.
+	pkgFail := New(func(c *Config) {
+		c.Secret = ""
+		c.EnvKey = "MISSING_KEY"
+		c.RequireSecret = true
+	})
+	// Pre-populate by registering successfully first via env.
+	envWith := makeEnv(map[string]string{"MISSING_KEY": "present-secret"})
+	appWith, err := laravel.New(laravel.Options{
+		Env:      envWith,
+		Config:   config.FromEnv(envWith),
+		Packages: []laravel.Package{pkgFail},
+	})
+	if err != nil {
+		t.Fatalf("appWith: %v", err)
+	}
+	defer func() { _ = appWith.Close() }()
+	prevCipher := pkgFail.Cipher()
+	prevCfg := pkgFail.Config()
+
+	envMissing := makeEnv(nil)
+	if _, err := laravel.New(laravel.Options{
+		Env:      envMissing,
+		Config:   config.FromEnv(envMissing),
+		Packages: []laravel.Package{pkgFail},
+	}); !errors.Is(err, ErrEmptySecret) {
+		t.Fatalf("expected ErrEmptySecret on failed re-registration, got %v", err)
+	}
+	if pkgFail.Cipher() != prevCipher || pkgFail.Config().Secret != prevCfg.Secret {
+		t.Fatal("failed registration mutated existing package state")
+	}
+
+	// Re-registering without secret (when RequireSecret=false) clears stale cipher.
+	envEmpty := makeEnv(nil)
+	app2, err := laravel.New(laravel.Options{
+		Env:      envEmpty,
+		Config:   config.FromEnv(envEmpty),
+		Packages: []laravel.Package{pkg},
+	})
+	if err != nil {
+		t.Fatalf("app2 laravel.New: %v", err)
+	}
+	defer func() { _ = app2.Close() }()
+	if pkg.Cipher() != nil {
+		t.Fatal("expected stale cipher to be cleared when re-registered without secret")
 	}
 }

@@ -66,15 +66,24 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		}
 	}
 
-	envKey := strings.TrimSpace(cfg.EnvKey)
-	if envKey == "" {
-		envKey = DefaultEnvKey
+	cfg.EnvKey = strings.TrimSpace(cfg.EnvKey)
+	if cfg.EnvKey == "" {
+		cfg.EnvKey = DefaultEnvKey
+	}
+	if cfg.Prefix == "" {
+		cfg.Prefix = DefaultPrefix
+	}
+	if cfg.Salt == "" {
+		cfg.Salt = DefaultSalt
+	}
+	if cfg.MinMaskLength <= 4 {
+		cfg.MinMaskLength = DefaultMinMaskLength
 	}
 	if cfg.Secret == "" {
-		cfg.Secret = app.Env().String(envKey, "")
+		cfg.Secret = app.Env().String(cfg.EnvKey, "")
 	}
-	p.cfg = cfg
 
+	var nextCipher *Cipher
 	if cfg.Secret != "" {
 		c, err := NewCipher(
 			cfg.Secret,
@@ -88,10 +97,15 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		if err != nil {
 			return err
 		}
-		p.cipher = c
-		app.Services(p.cipher)
+		nextCipher = c
 	} else if cfg.RequireSecret {
 		return ErrEmptySecret
+	}
+
+	p.cfg = cfg
+	p.cipher = nextCipher
+	if p.cipher != nil {
+		app.Services(p.cipher)
 	}
 
 	app.Services(p)

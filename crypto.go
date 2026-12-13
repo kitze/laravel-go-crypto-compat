@@ -80,9 +80,19 @@ var (
 	ErrNilCipher = errors.New("cryptocompat: cipher is nil or uninitialized")
 )
 
+type keyFlight struct {
+	done chan struct{}
+	key  []byte
+	err  error
+}
+
 var (
-	keyCacheMu sync.RWMutex
-	keyCache   = make(map[string][]byte)
+	keyCacheMu      sync.Mutex
+	keyCache        = make(map[string][]byte)
+	keyInFlight     = make(map[string]*keyFlight)
+	deriveScryptKey = func(secret, salt []byte) ([]byte, error) {
+		return scrypt.Key(secret, salt, DefaultScryptN, DefaultScryptR, DefaultScryptP, KeyLength)
+	}
 )
 
 // DeriveKey derives a 32-byte AES-256 key matching Node.js
@@ -103,30 +113,67 @@ func DeriveKeyWithSalt(secret, salt string) ([]byte, error) {
 	}
 
 	cacheID := keyCacheFingerprint(secret, salt)
-	keyCacheMu.RLock()
+	keyCacheMu.Lock()
 	if cached, ok := keyCache[cacheID]; ok && len(cached) == KeyLength {
 		out := make([]byte, KeyLength)
 		copy(out, cached)
-		keyCacheMu.RUnlock()
+		keyCacheMu.Unlock()
 		return out, nil
 	}
-	keyCacheMu.RUnlock()
-
-	key, err := scrypt.Key([]byte(secret), []byte(salt), DefaultScryptN, DefaultScryptR, DefaultScryptP, KeyLength)
-	if err != nil {
-		return nil, fmt.Errorf("cryptocompat: scrypt key derivation failed: %w", err)
+	if flight, ok := keyInFlight[cacheID]; ok {
+		keyCacheMu.Unlock()
+		<-flight.done
+		if flight.err != nil {
+			return nil, flight.err
+		}
+		out := make([]byte, KeyLength)
+		copy(out, flight.key)
+		return out, nil
 	}
+	flight := &keyFlight{done: make(chan struct{})}
+	keyInFlight[cacheID] = flight
+	deriveFn := deriveScryptKey
+	keyCacheMu.Unlock()
+
+	completed := false
+	defer func() {
+		if !completed {
+			flight.err = errors.New("cryptocompat: scrypt key derivation aborted")
+			keyCacheMu.Lock()
+			delete(keyInFlight, cacheID)
+			keyCacheMu.Unlock()
+			close(flight.done)
+		}
+	}()
+
+	key, err := deriveFn([]byte(secret), []byte(salt))
+	if err != nil {
+		flight.err = fmt.Errorf("cryptocompat: scrypt key derivation failed: %w", err)
+		keyCacheMu.Lock()
+		delete(keyInFlight, cacheID)
+		keyCacheMu.Unlock()
+		completed = true
+		close(flight.done)
+		return nil, flight.err
+	}
+
+	stored := make([]byte, KeyLength)
+	copy(stored, key)
+	flight.key = stored
 
 	keyCacheMu.Lock()
 	if len(keyCache) >= maxKeyCacheEntries {
 		clear(keyCache)
 	}
-	stored := make([]byte, KeyLength)
-	copy(stored, key)
 	keyCache[cacheID] = stored
+	delete(keyInFlight, cacheID)
 	keyCacheMu.Unlock()
+	completed = true
+	close(flight.done)
 
-	return key, nil
+	out := make([]byte, KeyLength)
+	copy(out, stored)
+	return out, nil
 }
 
 func keyCacheFingerprint(secret, salt string) string {
@@ -537,8 +584,21 @@ func (c *Cipher) MaskStoredSecret(stored *string) string {
 	if c == nil || stored == nil || *stored == "" {
 		return MaskedSecret
 	}
-	raw := strings.TrimPrefix(*stored, c.prefix)
-	plain, err := c.Decrypt(raw)
+	val := *stored
+	var (
+		plain string
+		err   error
+	)
+	if c.prefix != "" && strings.HasPrefix(val, c.prefix) {
+		plain, err = c.Decrypt(strings.TrimPrefix(val, c.prefix))
+		if err != nil {
+			// Custom prefixes can collide with the opening Base64 characters of
+			// a raw ciphertext IV; fall back to authenticating the full value.
+			plain, err = c.Decrypt(val)
+		}
+	} else {
+		plain, err = c.Decrypt(val)
+	}
 	if err != nil {
 		return MaskedSecret
 	}
@@ -567,10 +627,15 @@ func (c *Cipher) notifyPlaintextFallback(recordID string) {
 		recordID = "(unknown record)"
 	}
 	c.plaintextMu.Lock()
-	defer c.plaintextMu.Unlock()
 	if _, seen := c.plaintextLogged[recordID]; seen || len(c.plaintextLogged) >= c.plaintextLogLimit {
+		c.plaintextMu.Unlock()
 		return
 	}
 	c.plaintextLogged[recordID] = struct{}{}
-	c.logger.Warn("cryptocompat: value is still plaintext (pre-backfill fallback)", "recordId", recordID)
+	logger := c.logger
+	c.plaintextMu.Unlock()
+
+	if logger != nil {
+		logger.Warn("cryptocompat: value is still plaintext (pre-backfill fallback)", "recordId", recordID)
+	}
 }
