@@ -3,7 +3,7 @@ module github.com/kitze/laravel-go-crypto-compat
 go 1.27
 
 require (
-	go.laravel.com v0.2.0
+	go.laravel.com v0.4.0
 	golang.org/x/crypto v0.60.0
 )
 
